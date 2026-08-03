@@ -1,0 +1,42 @@
+services:
+  - type: web
+    name: mediguide
+    runtime: docker
+    plan: free
+    # Public port is Streamlit (Render $PORT). FastAPI stays on 8000 inside the container.
+    healthCheckPath: /
+    envVars:
+      - key: AZURE_OPENAI_ENDPOINT
+        sync: false
+      - key: AZURE_OPENAI_API_KEY
+        sync: false
+      - key: AZURE_OPENAI_API_VERSION
+        value: 2024-12-01-preview
+      - key: AZURE_OPENAI_CHAT_DEPLOYMENT
+        value: gpt-5-mini
+      - key: AZURE_OPENAI_EMBEDDING_DEPLOYMENT
+        value: text-embedding-3-small
+      - key: AZURE_OPENAI_EMBEDDING_DIMENSIONS
+        value: "1536"
+      - key: AZURE_OPENAI_WHISPER_ENDPOINT
+        sync: false
+      - key: AZURE_OPENAI_WHISPER_API_KEY
+        sync: false
+      - key: AZURE_OPENAI_WHISPER_DEPLOYMENT
+        value: whisper
+      - key: AZURE_OPENAI_WHISPER_API_VERSION
+        value: 2024-06-01
+      - key: PROMPT_VERSION
+        value: v1.0-azure-2026-08
+      - key: FRONTEND_API_URL
+        value: http://127.0.0.1:8000
+      - key: DATA_DIR
+        value: /app/data
+      - key: CHROMA_PERSIST_DIR
+        value: /app/chroma_db
+      - key: LOGS_DIR
+        value: /app/logs
+      - key: API_PORT
+        value: "8000"
+      - key: ANONYMIZED_TELEMETRY
+        value: "False"
