@@ -1,29 +1,40 @@
-"""HTTP API client helpers for frontend pages."""
 from __future__ import annotations
 
+import logging
 from typing import Any, Dict
 
 import httpx
 
+logger = logging.getLogger(__name__)
+
 
 class ApiClient:
-    """Small wrapper around httpx for the MediGuide frontend.
+    """Small, testable HTTP client wrapper for the FastAPI backend.
 
-    Keeps a single responsibility (HTTP calls) and is easy to test/mock.
+    Keeps a persistent httpx.Client to reuse connections and centralizes
+    timeouts, error handling and logging.
     """
 
     def __init__(self, base_url: str, timeout: float = 60.0) -> None:
         self.base_url = base_url.rstrip("/")
-        self.timeout = timeout
+        self._client = httpx.Client(timeout=timeout)
 
-    def post(self, path: str, payload: Dict[str, Any]) -> httpx.Response:
+    def get(self, path: str) -> Dict[str, Any]:
         url = f"{self.base_url}{path}"
-        with httpx.Client(timeout=self.timeout) as client:
-            response = client.post(url, json=payload)
-        return response
+        logger.debug("GET %s", url)
+        resp = self._client.get(url)
+        resp.raise_for_status()
+        return resp.json()
 
-    def get(self, path: str) -> httpx.Response:
+    def post(self, path: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         url = f"{self.base_url}{path}"
-        with httpx.Client(timeout=self.timeout) as client:
-            response = client.get(url)
-        return response
+        logger.debug("POST %s payload_keys=%s", url, list(payload.keys()))
+        resp = self._client.post(url, json=payload)
+        resp.raise_for_status()
+        return resp.json()
+
+    def close(self) -> None:
+        try:
+            self._client.close()
+        except Exception:
+            logger.exception("Error closing httpx client")
