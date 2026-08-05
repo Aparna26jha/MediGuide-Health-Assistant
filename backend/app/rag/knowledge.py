@@ -9,7 +9,14 @@ import re
 import threading
 import time
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from pathlib import Path
+from typing import Any
+
+try:
+    import tiktoken
+except ImportError:  # pragma: no cover
+    tiktoken = None
 
 # Quiet Chroma telemetry noise in student demos
 os.environ.setdefault("ANONYMIZED_TELEMETRY", "False")
@@ -18,7 +25,7 @@ import chromadb
 from chromadb.api.models.Collection import Collection
 from openai import APIStatusError, AzureOpenAI
 
-from app.config import Settings
+from app.config import DebugSettings, Settings
 
 logger = logging.getLogger("mediguide.rag")
 
@@ -29,6 +36,7 @@ CATEGORY_LABELS = {
 }
 
 COLLECTION_NAME = "healthcare_knowledge_azure"
+DEFAULT_MIN_SCORE = 0.15
 
 
 @dataclass
@@ -55,7 +63,6 @@ class AzureEmbeddingFunction:
                 return self._client.embeddings.create(
                     model=self._deployment,
                     input=texts,
-                    dimensions=self._dimensions,
                 )
             except APIStatusError as exc:
                 last_exc = exc
@@ -106,37 +113,81 @@ class AzureEmbeddingFunction:
         return list(response.data[0].embedding)
 
 
-def chunk_text(text: str, chunk_size: int, overlap: int) -> list[str]:
-    text = re.sub(r"\n{3,}", "\n\n", text).strip()
-    if len(text) <= chunk_size:
-        return [text]
+def count_tokens(text: str, model: str = "gpt-4o-mini") -> int:
+    if tiktoken is not None:
+        try:
+            enc = tiktoken.encoding_for_model(model)
+            return len(enc.encode(text))
+        except Exception:
+            pass
+    return len(text.split())
 
-    chunks: list[str] = []
+
+def _normalize_text(text: str) -> str:
+    return " ".join(text.strip().split())
+
+
+def chunk_text(text: str, chunk_size: int, overlap: int, model: str = "gpt-4o-mini") -> list[str]:
+    normalized = re.sub(r"\n{3,}", "\n\n", text).strip()
+
+    if tiktoken is not None:
+        try:
+            enc = tiktoken.encoding_for_model(model)
+            token_ids = enc.encode(normalized)
+            if len(token_ids) <= chunk_size:
+                return [normalized]
+
+            chunks: list[str] = []
+            start = 0
+            while start < len(token_ids):
+                end = min(len(token_ids), start + chunk_size)
+                chunk = enc.decode(token_ids[start:end]).strip()
+                if end < len(token_ids):
+                    split_at = chunk.rfind(". ")
+                    if split_at > int(len(chunk) * 0.5):
+                        chunk = chunk[: split_at + 1].strip()
+                        end = start + len(enc.encode(chunk))
+                chunks.append(chunk)
+                if end >= len(token_ids):
+                    break
+                start = max(end - overlap, start + 1)
+            return chunks
+        except Exception:
+            pass
+
+    tokens = normalized.split()
+    if len(tokens) <= chunk_size:
+        return [normalized]
+
+    chunks = []
     start = 0
-    while start < len(text):
-        end = min(len(text), start + chunk_size)
-        if end < len(text):
-            split_at = text.rfind("\n\n", start, end)
-            if split_at <= start:
-                split_at = text.rfind(". ", start, end)
-            if split_at > start:
-                end = split_at + 1
-        piece = text[start:end].strip()
-        if piece:
-            chunks.append(piece)
-        if end >= len(text):
+    while start < len(tokens):
+        end = min(len(tokens), start + chunk_size)
+        chunk = " ".join(tokens[start:end]).strip()
+        if end < len(tokens):
+            split_at = chunk.rfind(". ")
+            if split_at > int(len(chunk) * 0.5):
+                chunk = chunk[: split_at + 1].strip()
+                end = start + len(chunk.split())
+        chunks.append(chunk)
+        if end >= len(tokens):
             break
         start = max(end - overlap, start + 1)
     return chunks
 
 
 class KnowledgeBase:
-    def __init__(self, settings: Settings):
+    def __init__(self, settings: Settings, debug: DebugSettings | None = None):
         if not settings.azure_openai_endpoint or not settings.azure_openai_api_key:
             raise ValueError("Azure OpenAI endpoint and API key are required for embeddings.")
 
         self.settings = settings
+        self.debug = debug or DebugSettings()
         self.data_dir = Path(settings.data_dir)
+        if not self.data_dir.is_dir():
+            raise ValueError(f"Knowledge data directory does not exist: {self.data_dir}")
+
+        settings.chroma_persist_dir.mkdir(parents=True, exist_ok=True)
         self.client = AzureOpenAI(
             api_key=settings.azure_openai_api_key,
             api_version=settings.azure_openai_api_version,
@@ -171,6 +222,80 @@ class KnowledgeBase:
             titles.setdefault(label, set()).add(meta.get("title", ""))
         return {k: len(v) for k, v in titles.items()}
 
+    @staticmethod
+    def _normalize_query(query: str) -> str:
+        return " ".join(query.strip().split())
+
+    @staticmethod
+    def _validate_metadata(meta: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "title": str(meta.get("title", "Untitled"))[:256],
+            "category": str(meta.get("category", "unknown")),
+            "category_label": str(meta.get("category_label", meta.get("category", "Unknown"))),
+            "source_path": str(meta.get("source_path", "")),
+            "chunk_index": int(meta.get("chunk_index", 0)),
+            "corpus_fingerprint": str(meta.get("corpus_fingerprint", "")),
+        }
+
+    def _resolve_source_path(self, source_path: str) -> Path | None:
+        try:
+            resolved = (self.data_dir / source_path).resolve()
+            if resolved.is_relative_to(self.data_dir.resolve()):
+                return resolved
+        except Exception:
+            pass
+        return None
+
+    @staticmethod
+    def _clip_query(query: str, max_tokens: int, model: str) -> str:
+        tokens = query.split()
+        if len(tokens) <= max_tokens:
+            return query
+        if tiktoken is not None:
+            try:
+                enc = tiktoken.encoding_for_model(model)
+                token_list = enc.encode(query)
+                clipped = enc.decode(token_list[:max_tokens])
+                return clipped
+            except Exception:
+                pass
+        return " ".join(tokens[:max_tokens])
+
+    @staticmethod
+    def _lexical_similarity(query: str, source_text: str) -> float:
+        if not query or not source_text:
+            return 0.0
+        return SequenceMatcher(None, query.lower(), source_text.lower()).ratio()
+
+    @staticmethod
+    def _re_rank(query: str, candidates: list[RetrievedChunk]) -> list[RetrievedChunk]:
+        ranked = []
+        for candidate in candidates:
+            lexical_score = KnowledgeBase._lexical_similarity(query, candidate.text)
+            combined_score = candidate.score * 0.7 + lexical_score * 0.3
+            ranked.append(
+                RetrievedChunk(
+                    title=candidate.title,
+                    category=candidate.category,
+                    text=candidate.text,
+                    score=round(combined_score, 4),
+                    source_path=candidate.source_path,
+                )
+            )
+        return sorted(ranked, key=lambda item: item.score, reverse=True)
+
+    def verify_index_integrity(self) -> tuple[int, int]:
+        if self.collection.count() == 0:
+            return 0, 0
+        result = self.collection.get(include=["metadatas"])
+        total = 0
+        invalid = 0
+        for meta in result.get("metadatas") or []:
+            if not meta or not meta.get("source_path"):
+                invalid += 1
+            total += 1
+        return total, invalid
+
     def documents_indexed(self) -> int:
         return sum(self.category_counts().values())
 
@@ -204,6 +329,9 @@ class KnowledgeBase:
             if not files:
                 raise FileNotFoundError(f"No markdown knowledge files found in {self.data_dir}")
 
+            if self.debug.max_indexed_files is not None:
+                files = files[: self.debug.max_indexed_files]
+
             digest = self._corpus_fingerprint(files)
             current = self._existing_fingerprint()
             if not force and current == digest and self.collection.count() > 0:
@@ -219,7 +347,7 @@ class KnowledgeBase:
             try:
                 self.chroma.delete_collection(COLLECTION_NAME)
             except Exception:
-                pass
+                logger.warning("Failed to delete existing collection during reindex; continuing.")
             self.collection = self.chroma.get_or_create_collection(
                 name=COLLECTION_NAME,
                 metadata={
@@ -243,7 +371,12 @@ class KnowledgeBase:
                     title = first_line
 
                 for idx, chunk in enumerate(
-                    chunk_text(text, self.settings.chunk_size, self.settings.chunk_overlap)
+                    chunk_text(
+                        text,
+                        self.settings.chunk_size,
+                        self.settings.chunk_overlap,
+                        self.settings.tokenizer_model,
+                    )
                 ):
                     chunk_id = hashlib.md5(f"{path}:{idx}:{chunk[:40]}".encode()).hexdigest()
                     ids.append(chunk_id)
@@ -259,7 +392,7 @@ class KnowledgeBase:
                         }
                     )
 
-            batch_size = 8  # smaller batches = steadier memory on Render free tier
+            batch_size = self.settings.embedding_batch_size
             total = len(documents)
             for i in range(0, total, batch_size):
                 batch_docs = documents[i : i + batch_size]
@@ -340,6 +473,13 @@ class KnowledgeBase:
         if not self.is_ready or self.collection.count() == 0:
             return []
 
+        query = self._normalize_query(query)
+        if not query:
+            return []
+
+        query = self._clip_query(
+            query, self.settings.query_token_limit, self.settings.tokenizer_model
+        )
         k = top_k or self.settings.top_k
         allowed_categories = {
             "clinical_staff": {"clinical_guidelines", "insurance_policies"},
@@ -350,28 +490,54 @@ class KnowledgeBase:
         query_embedding = self.embedder.embed_query(query)
         result = self.collection.query(
             query_embeddings=[query_embedding],
-            n_results=max(k * 3, 8),
+            n_results=max(k * self.settings.candidate_multiplier, 10),
             include=["documents", "metadatas", "distances"],
         )
 
-        chunks: list[RetrievedChunk] = []
         docs = (result.get("documents") or [[]])[0]
         metas = (result.get("metadatas") or [[]])[0]
         distances = (result.get("distances") or [[]])[0]
 
+        candidates: list[RetrievedChunk] = []
         for doc, meta, dist in zip(docs, metas, distances):
-            if meta.get("category") not in allowed_categories:
+            if dist is None:
                 continue
-            score = float(1.0 - dist) if dist is not None else 0.0
-            chunks.append(
+
+            metadata = self._validate_metadata(meta or {})
+            if metadata["category"] not in allowed_categories:
+                continue
+
+            score = float(1.0 - dist)
+            if score < max(self.settings.min_similarity_threshold, DEFAULT_MIN_SCORE):
+                continue
+
+            if self._resolve_source_path(metadata["source_path"]) is None:
+                logger.warning(
+                    "Skipping retrieval result with invalid source_path=%s",
+                    metadata["source_path"],
+                )
+                continue
+
+            candidates.append(
                 RetrievedChunk(
-                    title=meta.get("title", "Untitled"),
-                    category=meta.get("category_label", meta.get("category", "Unknown")),
+                    title=metadata["title"],
+                    category=metadata["category_label"],
                     text=doc,
                     score=round(score, 4),
-                    source_path=meta.get("source_path", ""),
+                    source_path=metadata["source_path"],
                 )
             )
+
+        if self.settings.enable_re_ranking:
+            candidates = self._re_rank(query, candidates)
+
+        chunks: list[RetrievedChunk] = []
+        seen_source_paths: set[str] = set()
+        for candidate in candidates:
+            if candidate.source_path in seen_source_paths:
+                continue
+            seen_source_paths.add(candidate.source_path)
+            chunks.append(candidate)
             if len(chunks) >= k:
                 break
         return chunks
